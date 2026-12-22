@@ -40,6 +40,8 @@ const SYMBOLS = [
 class DerivBotClient {
   private ws: WebSocket | null = null;
   private running = false;
+  private reqId = 0;
+  private pending = new Map<number, (data: any) => void>();
   private onMessage: (msg: object) => void;
 
   constructor(onMessage: (msg: object) => void) {
@@ -50,30 +52,16 @@ class DerivBotClient {
     this.onMessage(msg);
   }
 
-  private messageQueue: ((data: any) => void)[] = [];
-
-  private setupMessageRouter() {
-    this.ws!.onmessage = (event: MessageEvent) => {
-      const data = JSON.parse(event.data);
-      console.log('[BOT MSG]', JSON.stringify(data).slice(0, 200));
-      if ('tick' in data) {
-        this.tickHandler?.(data);
-        return;
-      }
-      if ('subscription' in data && 'echo_req' in data && 'ticks' in data.echo_req) {
-        return;
-      }
-      const resolver = this.messageQueue.shift();
-      if (resolver) resolver(data);
-    };
-  }
-
-  private tickHandler: ((data: any) => void) | null = null;
-
-  private async sendAndReceive(msg: object): Promise<object> {
+  /** Send a request and wait for the reply that carries the same req_id. */
+  private request(msg: object): Promise<any> {
     return new Promise((resolve) => {
-      this.messageQueue.push(resolve);
-      this.ws?.send(JSON.stringify(msg));
+      if (this.ws?.readyState !== WebSocket.OPEN) {
+        resolve({ error: { message: 'Connection is not open' } });
+        return;
+      }
+      const id = ++this.reqId;
+      this.pending.set(id, resolve);
+      this.ws.send(JSON.stringify({ ...msg, req_id: id }));
     });
   }
 
@@ -94,6 +82,105 @@ class DerivBotClient {
       stake: initialStake, take_profit, stop_loss,
     } = config;
 
+    const contractTypes = mode === 'EVEN_ODD'
+      ? ['DIGITEVEN', 'DIGITODD']
+      : ['DIGITOVER', 'DIGITUNDER'];
+    const boostedStake = Math.round(initialStake * 2.1 * 100) / 100;
+
+    let tradeTypeIndex = 0;
+    let totalProfit = 0;
+    let settled = 0;
+    let wins = 0;
+    let balance = 0;
+    let currency = '';
+    let buying = false;
+    let stopReason: string | null = null;
+    // The single martingale step: waiting to be placed, or placed and unsettled.
+    let recovery: 'none' | 'queued' | 'open' = 'none';
+    const open = new Map<number, { boosted: boolean }>();
+    let finish: () => void = () => {};
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+
+    /** Stop buying, but stay connected until open trades have settled. */
+    const halt = (reason: string) => {
+      stopReason = stopReason ?? reason;
+      if (open.size === 0 && !buying) finish();
+    };
+
+    const fail = (message: string) => {
+      this.emit({ type: 'error', message });
+      halt('error');
+    };
+
+    const onResult = (contract: any, subscriptionId?: string) => {
+      const trade = open.get(contract.contract_id);
+      if (!trade || !contract.is_sold) return;
+      open.delete(contract.contract_id);
+      if (subscriptionId) this.request({ forget: subscriptionId });
+
+      const profit = Number(contract.profit);
+      const won = profit > 0;
+      totalProfit = Math.round((totalProfit + profit) * 100) / 100;
+      settled++;
+      if (won) wins++;
+
+      if (trade.boosted) recovery = 'none';
+      if (!won) {
+        tradeTypeIndex = 1 - tradeTypeIndex;
+        if (!trade.boosted && recovery === 'none') recovery = 'queued';
+      }
+
+      this.emit({ type: 'result', won, profit, total_profit: totalProfit, balance, wins, trade_count: settled });
+
+      if (totalProfit >= take_profit) halt('take_profit');
+      else if (totalProfit <= -Math.abs(stop_loss)) halt('stop_loss');
+      else if (stopReason) halt(stopReason);
+    };
+
+    const placeTrade = async () => {
+      buying = true;
+      const boosted = recovery === 'queued';
+      if (boosted) recovery = 'open';
+      const stake = boosted ? boostedStake : initialStake;
+      const tradeType = contractTypes[tradeTypeIndex];
+
+      const proposal = await this.request({
+        proposal: 1,
+        amount: stake,
+        basis: 'stake',
+        contract_type: tradeType,
+        currency,
+        duration: 1,
+        duration_unit: 't',
+        underlying_symbol: symbol,
+        ...(mode === 'OVER_UNDER' ? { barrier: String(barrier) } : {}),
+      });
+
+      let bought: any = null;
+      if (!proposal.error && proposal.proposal?.id && this.running && !stopReason) {
+        bought = await this.request({ buy: proposal.proposal.id, price: stake });
+      }
+      buying = false;
+
+      const contractId = bought?.buy?.contract_id;
+      if (!contractId) {
+        const error = proposal.error ?? bought?.error;
+        if (stopReason) halt(stopReason);
+        else if (this.running) fail(error?.message ?? 'Trade was not placed');
+        return;
+      }
+
+      open.set(contractId, { boosted });
+      this.emit({ type: 'trade', contract_id: contractId, trade_type: tradeType, stake, status: 'placed' });
+
+      // Follow this exact contract; Deriv pushes an update when it settles.
+      const reply = await this.request({ proposal_open_contract: 1, contract_id: contractId, subscribe: 1 });
+      if (reply.error && this.running) {
+        open.delete(contractId);
+        fail(`Could not track contract ${contractId}: ${reply.error.message}`);
+      }
+    };
+
     try {
       this.ws = new WebSocket(wsUrl);
 
@@ -103,161 +190,55 @@ class DerivBotClient {
       });
 
       this.emit({ type: 'status', status: 'connecting' });
-      this.setupMessageRouter();
 
-      const balResp: any = await this.sendAndReceive({ balance: 1, subscribe: 0 });
-      const balance = balResp.balance.balance;
-      const currency = balResp.balance.currency;
+      this.ws.onmessage = (event: MessageEvent) => {
+        const data = JSON.parse(event.data);
+        if (data.error) console.log('[BOT ERROR]', data.msg_type, data.error.code, data.error.message);
 
-      this.emit({ type: 'status', status: 'running', balance, currency });
+        if (data.balance) balance = data.balance.balance;
 
-      let contractTypes: string[];
-      if (mode === 'EVEN_ODD') {
-        contractTypes = ['DIGITEVEN', 'DIGITODD'];
-      } else {
-        contractTypes = ['DIGITOVER', 'DIGITUNDER'];
-      }
-
-      let tradeTypeIndex = 0;
-      let stake = initialStake;
-      let totalProfit = 0;
-      let tradeCount = 0;
-      let wins = 0;
-      let referenceBalance = balance;
-      let firstTick = true;
-      let pendingTrade = false;
-      let pendingContractId: string | null = null;
-
-      this.ws.send(JSON.stringify({ ticks: symbol, subscribe: 1 }));
-
-      const placeTrade = async (tradeType: string, tradeStake: number) => {
-        const proposalResp: any = await this.sendAndReceive({
-          proposal: 1,
-          amount: tradeStake,
-          basis: 'stake',
-          contract_type: tradeType,
-          currency,
-          duration: 1,
-          duration_unit: 't',
-          underlying_symbol: symbol,
-          ...(mode === 'OVER_UNDER' ? { barrier: String(barrier) } : {}),
-        });
-
-        if (proposalResp.error) {
-          return { contractId: null, error: proposalResp.error.message ?? 'Proposal failed' };
+        const resolve = this.pending.get(data.req_id);
+        if (resolve) {
+          this.pending.delete(data.req_id);
+          resolve(data);
         }
 
-        const proposalId = proposalResp.proposal?.id;
-        if (!proposalId) {
-          return { contractId: null, error: 'No proposal ID received' };
+        if (data.proposal_open_contract) {
+          onResult(data.proposal_open_contract, data.subscription?.id);
         }
 
-        const buyResp: any = await this.sendAndReceive({
-          buy: proposalId,
-          price: tradeStake,
-        });
-
-        if ('buy' in buyResp) {
-          return { contractId: buyResp.buy.contract_id, error: null };
-        } else {
-          return { contractId: null, error: buyResp.error?.message ?? 'Unknown error' };
-        }
-      };
-
-      const getLastProfit = async (): Promise<{ profit: number | null; newBalance: number | null }> => {
-        const resp: any = await this.sendAndReceive({
-          statement: 1,
-          description: 1,
-          limit: 1,
-          offset: 0,
-          action_type: 'sell',
-        });
-        const txns = resp?.statement?.transactions ?? [];
-        if (!txns.length) return { profit: null, newBalance: null };
-        const balanceAfter = txns[0].balance_after ?? referenceBalance;
-        return {
-          profit: Math.round((balanceAfter - referenceBalance) * 100) / 100,
-          newBalance: balanceAfter,
-        };
-      };
-
-      await new Promise<void>((resolve) => {
-        this.tickHandler = async (data: any) => {
-          if (!this.running) { resolve(); return; }
-
+        if (data.tick && this.running) {
           const quote = data.tick.quote;
-          // pip_size matters: JS drops trailing zeros, so 1234.50 stringifies
-          // to "1234.5" and slice(-1) would read the digit as 5 instead of 0.
+          // pip_size matters: JS drops trailing zeros.
           const lastDigit = getLastDigit(quote, data.tick.pip_size ?? 2);
           this.emit({ type: 'tick', quote, last_digit: lastDigit });
+          // Buy on every tick, unless the previous purchase is still in progress.
+          if (!buying && !stopReason) placeTrade();
+        }
+      };
 
-          if (firstTick) {
-            firstTick = false;
-            const tradeType = contractTypes[tradeTypeIndex];
-            const { contractId, error } = await placeTrade(tradeType, stake);
-            if (error) {
-              this.emit({ type: 'error', message: error });
-              this.running = false; resolve(); return;
-            }
-            pendingTrade = true;
-            pendingContractId = contractId;
-            tradeCount++;
-            this.emit({ type: 'trade', contract_id: contractId, trade_type: tradeType, stake, status: 'placed' });
-            return;
-          }
+      this.ws.onclose = (e) => {
+        if (this.running) this.emit({ type: 'error', message: `Connection closed (code ${e.code}) ${e.reason}` });
+        this.pending.forEach((resolve) => resolve({ error: { message: 'Connection closed' } }));
+        this.pending.clear();
+        finish();
+      };
+      this.ws.onerror = () => { this.emit({ type: 'error', message: 'WebSocket error' }); finish(); };
 
-          if (pendingTrade) {
-            const { profit, newBalance } = await getLastProfit();
-            if (profit === null) return;
+      const balResp = await this.request({ balance: 1, subscribe: 1 });
+      if (balResp.error) throw new Error(balResp.error.message);
+      currency = balResp.balance.currency;
+      this.emit({ type: 'status', status: 'running', balance, currency });
 
-            const won = profit > 0;
-            totalProfit = Math.round((totalProfit + profit) * 100) / 100;
-            if (won) wins++;
-            referenceBalance = newBalance!;
-            pendingTrade = false;
-
-            this.emit({ type: 'result', won, profit, total_profit: totalProfit, balance: newBalance, wins, trade_count: tradeCount });
-
-            if (totalProfit >= take_profit) {
-              this.emit({ type: 'status', status: 'stopped', reason: 'take_profit', total_profit: totalProfit });
-              this.running = false; resolve(); return;
-            }
-            if (totalProfit <= -Math.abs(stop_loss)) {
-              this.emit({ type: 'status', status: 'stopped', reason: 'stop_loss', total_profit: totalProfit });
-              this.running = false; resolve(); return;
-            }
-
-            if (won) {
-              stake = initialStake;
-            } else {
-              // Martingale once, then back to the initial stake.
-              stake = stake === initialStake
-                ? Math.round(initialStake * 2.1 * 100) / 100
-                : initialStake;
-              tradeTypeIndex = 1 - tradeTypeIndex;
-            }
-          }
-
-          const tradeType = contractTypes[tradeTypeIndex];
-          const { contractId, error } = await placeTrade(tradeType, stake);
-          if (error) {
-            this.emit({ type: 'error', message: error });
-            this.running = false; resolve(); return;
-          }
-          pendingTrade = true;
-          pendingContractId = contractId;
-          tradeCount++;
-          this.emit({ type: 'trade', contract_id: contractId, trade_type: tradeType, stake, status: 'placed' });
-        };
-
-        this.ws!.onclose = (e) => {
-  if (this.running) this.emit({ type: 'error', message: `Connection closed (code ${e.code}) ${e.reason}` });
-  resolve();
-};
-        this.ws!.onerror = () => { this.emit({ type: 'error', message: 'WebSocket error' }); resolve(); };
+      this.request({ ticks: symbol, subscribe: 1 }).then((reply) => {
+        if (reply.error && this.running) fail(reply.error.message);
       });
-      this.tickHandler = null;
 
+      await done;
+
+      if (this.running && (stopReason === 'take_profit' || stopReason === 'stop_loss')) {
+        this.emit({ type: 'status', status: 'stopped', reason: stopReason, total_profit: totalProfit });
+      }
     } catch (err: any) {
       this.emit({ type: 'error', message: err.message });
     } finally {
