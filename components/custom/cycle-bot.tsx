@@ -93,18 +93,20 @@ class DerivBotClient {
     let wins = 0;
     let balance = 0;
     let currency = '';
-    let buying = false;
+    let inFlight = 0; // purchases sent but not yet confirmed
     let stopReason: string | null = null;
     // The single martingale step: waiting to be placed, or placed and unsettled.
     let recovery: 'none' | 'queued' | 'open' = 'none';
-    const open = new Map<number, { boosted: boolean }>();
+    const open = new Map<number, { boosted: boolean; stake: number }>();
+    // Sale amounts that arrived before the purchase reply did.
+    const early = new Map<number, number>();
     let finish: () => void = () => {};
     const done = new Promise<void>((resolve) => { finish = resolve; });
 
     /** Stop buying, but stay connected until open trades have settled. */
     const halt = (reason: string) => {
       stopReason = stopReason ?? reason;
-      if (open.size === 0 && !buying) finish();
+      if (open.size === 0 && inFlight === 0) finish();
     };
 
     const fail = (message: string) => {
@@ -112,13 +114,16 @@ class DerivBotClient {
       halt('error');
     };
 
-    const onResult = (contract: any, subscriptionId?: string) => {
-      const trade = open.get(contract.contract_id);
-      if (!trade || !contract.is_sold) return;
-      open.delete(contract.contract_id);
-      if (subscriptionId) this.request({ forget: subscriptionId });
+    /** A sale pays out the amount received: 0 for a lost digit contract. */
+    const onSale = (contractId: number, received: number) => {
+      const trade = open.get(contractId);
+      if (!trade) {
+        early.set(contractId, received);
+        return;
+      }
+      open.delete(contractId);
 
-      const profit = Number(contract.profit);
+      const profit = Math.round((received - trade.stake) * 100) / 100;
       const won = profit > 0;
       totalProfit = Math.round((totalProfit + profit) * 100) / 100;
       settled++;
@@ -138,7 +143,7 @@ class DerivBotClient {
     };
 
     const placeTrade = async () => {
-      buying = true;
+      inFlight++;
       const boosted = recovery === 'queued';
       if (boosted) recovery = 'open';
       const stake = boosted ? boostedStake : initialStake;
@@ -160,7 +165,7 @@ class DerivBotClient {
       if (!proposal.error && proposal.proposal?.id && this.running && !stopReason) {
         bought = await this.request({ buy: proposal.proposal.id, price: stake });
       }
-      buying = false;
+      inFlight--;
 
       const contractId = bought?.buy?.contract_id;
       if (!contractId) {
@@ -170,14 +175,13 @@ class DerivBotClient {
         return;
       }
 
-      open.set(contractId, { boosted });
+      open.set(contractId, { boosted, stake });
       this.emit({ type: 'trade', contract_id: contractId, trade_type: tradeType, stake, status: 'placed' });
 
-      // Follow this exact contract; Deriv pushes an update when it settles.
-      const reply = await this.request({ proposal_open_contract: 1, contract_id: contractId, subscribe: 1 });
-      if (reply.error && this.running) {
-        open.delete(contractId);
-        fail(`Could not track contract ${contractId}: ${reply.error.message}`);
+      const received = early.get(contractId);
+      if (received !== undefined) {
+        early.delete(contractId);
+        onSale(contractId, received);
       }
     };
 
@@ -203,8 +207,10 @@ class DerivBotClient {
           resolve(data);
         }
 
-        if (data.proposal_open_contract) {
-          onResult(data.proposal_open_contract, data.subscription?.id);
+        const txn = data.transaction;
+        if (txn?.action === 'sell' && txn.contract_id) {
+          if (txn.balance !== undefined) balance = Number(txn.balance);
+          onSale(txn.contract_id, Number(txn.amount));
         }
 
         if (data.tick && this.running) {
@@ -212,8 +218,8 @@ class DerivBotClient {
           // pip_size matters: JS drops trailing zeros.
           const lastDigit = getLastDigit(quote, data.tick.pip_size ?? 2);
           this.emit({ type: 'tick', quote, last_digit: lastDigit });
-          // Buy on every tick, unless the previous purchase is still in progress.
-          if (!buying && !stopReason) placeTrade();
+          // Buy on every tick. Purchases may overlap; req_id keeps replies apart.
+          if (!stopReason) placeTrade();
         }
       };
 
@@ -229,6 +235,10 @@ class DerivBotClient {
       if (balResp.error) throw new Error(balResp.error.message);
       currency = balResp.balance.currency;
       this.emit({ type: 'status', status: 'running', balance, currency });
+
+      // One subscription reports every sale, so no request is needed per trade.
+      const txnResp = await this.request({ transaction: 1, subscribe: 1 });
+      if (txnResp.error) throw new Error(txnResp.error.message);
 
       this.request({ ticks: symbol, subscribe: 1 }).then((reply) => {
         if (reply.error && this.running) fail(reply.error.message);
