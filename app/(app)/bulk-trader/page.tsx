@@ -21,7 +21,7 @@ function ModeSwitch({
     <div className="mb-4 inline-flex rounded-lg border border-border p-1">
       {([
         ['single', 'Single symbol'],
-        ['cycle', 'Three-stage cycle'],
+        ['cycle', 'De La Rue'],
       ] as const).map(([value, label]) => (
         <button
           key={value}
