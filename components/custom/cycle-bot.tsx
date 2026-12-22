@@ -250,7 +250,10 @@ class DerivBotClient {
           this.emit({ type: 'trade', contract_id: contractId, trade_type: tradeType, stake, status: 'placed' });
         };
 
-        this.ws!.onclose = () => resolve();
+        this.ws!.onclose = (e) => {
+  if (this.running) this.emit({ type: 'error', message: `Connection closed (code ${e.code}) ${e.reason}` });
+  resolve();
+};
         this.ws!.onerror = () => { this.emit({ type: 'error', message: 'WebSocket error' }); resolve(); };
       });
       this.tickHandler = null;
